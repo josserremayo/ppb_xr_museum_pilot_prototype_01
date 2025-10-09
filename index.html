@@ -15,101 +15,611 @@
   <!--        Scripts Head      -->        
   <!-- ********************************* -->
   
-  <!-- show-on-near: registered BEFORE the scene so A-Frame can attach it -->
   <script>
   AFRAME.registerComponent('show-on-near', {
     schema: {
-      target: { type: 'selector' },              // e.g. #rig
-      distance: { type: 'number', default: 4 },  // meters
-      debug: { type: 'selector', default: null } // optional <a-entity text> for debugging
+      target:   { type: 'selector' },
+      distance: { type: 'number', default: 4 },
+      duration: { type: 'number', default: 1200 }
     },
     init() {
-      this._visible = false;
-      this.el.object3D.visible = false; // start hidden
+      this._opacity = 0;
       this._a = new THREE.Vector3();
       this._b = new THREE.Vector3();
-      // If a GLTF loads later, keep it hidden until near
-      this.el.addEventListener('model-loaded', () => {
-        this.el.object3D.visible = false;
-        this._visible = false;
-      });
+      this._base = new WeakMap();
+      if (this.el.object3D) this.el.object3D.visible = true;
+      this.captureBaseOpacities(this.el);
+      this.applyOpacity(0);
+      this.el.addEventListener('model-loaded', () => { this.captureBaseOpacities(this.el); this.applyOpacity(0); });
+      this.el.addEventListener('object3dset',   () => { this.captureBaseOpacities(this.el); this.applyOpacity(0); });
     },
-    tick() {
+    tick(time, delta) {
       const t = this.data.target;
       if (!t || !t.object3D) return;
-
       this.el.object3D.getWorldPosition(this._a);
       t.object3D.getWorldPosition(this._b);
       const d = this._a.distanceTo(this._b);
-      const shouldShow = d <= this.data.distance;
-
-      if (shouldShow !== this._visible) {
-        this.el.object3D.visible = shouldShow;
-        this._visible = shouldShow;
+      const goingIn = d <= this.data.distance;
+      const step    = (delta / this.data.duration) * (goingIn ? 1 : -1);
+      const next    = THREE.MathUtils.clamp(this._opacity + step, 0, 1);
+      if (next !== this._opacity) { this._opacity = next; this.applyOpacity(this._opacity); }
+    },
+    captureBaseOpacities(el) {
+      if (el.components && el.components.material) {
+        const matAttr = el.getAttribute('material') || {};
+        const base = (typeof matAttr.opacity === 'number') ? matAttr.opacity : 1;
+        this._base.set(el, base);
       }
-
-      // Optional on-screen debug — only if you wire a #debug entity
-      if (this.data.debug && this.data.debug.components && this.data.debug.components.text) {
-        this.data.debug.setAttribute('text', 'value', `dist: ${d.toFixed(2)}m (<= ${this.data.distance})`);
+      if (el.components && el.components.text) {
+        const txtAttr = el.getAttribute('text') || {};
+        const base = (typeof txtAttr.opacity === 'number') ? txtAttr.opacity : 1;
+        const key = { type: 'text', el };
+        el.__textBaseKey = key;
+        this._base.set(key, base);
       }
+      const mesh = el.getObject3D('mesh');
+      if (mesh) {
+        mesh.traverse(node => {
+          if (node.isMesh && node.material) {
+            const mats = Array.isArray(node.material) ? node.material : [node.material];
+            mats.forEach(m => { if (!this._base.has(m)) this._base.set(m, (typeof m.opacity === 'number') ? m.opacity : 1); });
+          }
+        });
+      }
+      Array.from(el.children).forEach(child => this.captureBaseOpacities(child));
+    },
+    applyOpacity(value) {
+      this.setOpacityForEl(this.el, value);
+      Array.from(this.el.children).forEach(child => this.setOpacityForEl(child, value));
+    },
+    setOpacityForEl(el, value) {
+      const mesh = el.getObject3D('mesh');
+      if (mesh) {
+        mesh.traverse(node => {
+          if (node.isMesh && node.material) {
+            const mats = Array.isArray(node.material) ? node.material : [node.material];
+            mats.forEach(m => {
+              const base = this._base.get(m) ?? 1;
+              const v = base * value;
+              m.transparent = v < 1 || base < 1;
+              m.opacity = v;
+              if (m.alphaTest) m.alphaTest = Math.min(m.alphaTest, 0.01);
+              m.needsUpdate = true;
+            });
+          }
+        });
+      }
+      if (el.components && el.components.material) {
+        const base = this._base.get(el) ?? 1;
+        const v = base * value;
+        el.setAttribute('material', 'transparent', v < 1 || base < 1);
+        el.setAttribute('material', 'opacity', v);
+      }
+      if (el.components && el.components.text) {
+        const current = el.getAttribute('text') || {};
+        el.setAttribute('text', Object.assign({}, current, { opacity: value }));
+      }
+      Array.from(el.children).forEach(child => this.setOpacityForEl(child, value));
+    }
+  });
+
+  // In-world video audio toggle component (unchanged behavior)
+  AFRAME.registerComponent('video-audio-toggle', {
+    schema: { video: { type: 'selector' }, label: { type: 'selector' } },
+    init() {
+      this._onClick = this.onClick.bind(this);
+      this._onEnter = () => this.el.setAttribute('material', 'opacity', 0.9);
+      this._onLeave = () => this.el.setAttribute('material', 'opacity', 0.7);
+      this.el.addEventListener('click', this._onClick);
+      this.el.addEventListener('mouseenter', this._onEnter);
+      this.el.addEventListener('mouseleave', this._onLeave);
+      this.updateLabel();
+    },
+    playVideo() {
+      const v = this.data.video;
+      if (!v) return;
+      const p = v.play();
+      if (p && typeof p.then === 'function') p.catch(()=>{});
+    },
+    onClick() {
+      const v = this.data.video; if (!v) return;
+      this.playVideo();
+      v.muted = !v.muted;
+      if (!v.muted && v.volume === 0) v.volume = 0.8;
+      this.updateLabel();
+    },
+    updateLabel() {
+      const v = this.data.video, label = this.data.label;
+      if (!v || !label) return;
+      const isMuted = v.muted || v.volume === 0;
+      const current = label.getAttribute('text') || {};
+      label.setAttribute('text', Object.assign({}, current, { value: isMuted ? 'Unmute' : 'Mute' }));
+    },
+    remove() {
+      this.el.removeEventListener('click', this._onClick);
+      this.el.removeEventListener('mouseenter', this._onEnter);
+      this.el.removeEventListener('mouseleave', this._onLeave);
+    }
+  });
+
+  // Toggle panel + play/pause voiceover; with ironclad first-click unlock
+  AFRAME.registerComponent('toggle-entity-visibility', {
+    schema: {
+      target:   { type: 'selector' },          // entity to show/hide
+      label:    { type: 'selector' },          // label entity to update
+      sound:    { type: 'selector', default: null }, // <a-sound> to control
+      playText: { default: 'Play' },
+      pauseText:{ default: 'Pause' }
+    },
+    init() {
+      this._onClick = this.onClick.bind(this);
+      this._onEnter = () => this.el.setAttribute('material', 'opacity', 0.9);
+      this._onLeave = () => this.el.setAttribute('material', 'opacity', 0.7);
+      this.el.addEventListener('click', this._onClick);
+      this.el.addEventListener('mouseenter', this._onEnter);
+      this.el.addEventListener('mouseleave', this._onLeave);
+      this.updateLabel(); // start as "Play"
+    },
+    unlockAudioIfNeeded() {
+      try {
+        const scene = this.el.sceneEl;
+        const ctx = scene && scene.audioListener && scene.audioListener.context;
+        if (ctx && ctx.state !== 'running') ctx.resume();
+      } catch (e) {}
+    },
+    onClick() {
+      const t = this.data.target;
+      const soundCmp = this.data.sound && this.data.sound.components ? this.data.sound.components.sound : null;
+      if (!t) return;
+
+      // Ensure audio context is running (first click on iOS/Chrome)
+      this.unlockAudioIfNeeded();
+
+      const visibleNow = !!t.getAttribute('visible');
+
+      if (visibleNow) {
+        // Hide + pause
+        t.setAttribute('visible', false);
+        if (soundCmp) { try { soundCmp.pauseSound(); } catch(e) {} }
+      } else {
+        // Show + play/resume (non-looping)
+        t.setAttribute('visible', true);
+        if (soundCmp) {
+          try {
+            if (!soundCmp.isPlaying) {
+              soundCmp.stopSound();
+              soundCmp.playSound();
+            }
+          } catch(e) {}
+        }
+      }
+      this.updateLabel();
+    },
+    updateLabel() {
+      const label = this.data.label;
+      const t = this.data.target;
+      const s = this.data.sound && this.data.sound.components ? this.data.sound.components.sound : null;
+      if (!label) return;
+      const panelVisible = t ? !!t.getAttribute('visible') : false;
+      const playing = s ? !!s.isPlaying : false;
+      const nextText = (panelVisible && playing) ? this.data.pauseText : this.data.playText;
+      const current = label.getAttribute('text') || {};
+      label.setAttribute('text', Object.assign({}, current, { value: nextText }));
+    },
+    remove() {
+      this.el.removeEventListener('click', this._onClick);
+      this.el.removeEventListener('mouseenter', this._onEnter);
+      this.el.removeEventListener('mouseleave', this._onLeave);
+    }
+  });
+
+  /* ============================================
+     NEW: "Lava lamp" color drift for GLTF meshes
+     - Smoothly cycles hue within a range (blue→purple)
+     - Gentle variation in saturation and lightness
+     - Works on textured materials (multiplies base color)
+  ============================================ */
+  AFRAME.registerComponent('lava-lamp-color', {
+    schema: {
+      // Hue range [0..1] (HSL). Defaults ≈ blue (0.62) → purple (0.78).
+      hueMin:   {default: 0.62},
+      hueMax:   {default: 0.78},
+      // Base saturation/lightness and breathing amplitudes.
+      sat:      {default: 0.85},
+      light:    {default: 0.55},
+      satAmp:   {default: 0.10},
+      lightAmp: {default: 0.08},
+      // Overall animation speed (cycles per second-ish).
+      speed:    {default: 0.08},
+      // Emissive strength so it “reads” under dim light.
+      emissive: {default: 0.35},
+      // Optional opacity breathing (0 disables).
+      opacityBreath: {default: 0.0}
+    },
+    init() {
+      this._materials = [];
+      this.captureMaterials = this.captureMaterials.bind(this);
+      this.applyColor = this.applyColor.bind(this);
+
+      this.el.addEventListener('model-loaded', this.captureMaterials);
+      this.el.addEventListener('object3dset', this.captureMaterials);
+      this.captureMaterials();
+
+      // Prime initial color.
+      const c = new THREE.Color();
+      c.setHSL(this.data.hueMin, this.data.sat, this.data.light);
+      this.applyColor(c, 1.0);
+    },
+    captureMaterials() {
+      this._materials.length = 0;
+      const mesh = this.el.getObject3D('mesh');
+      if (!mesh) return;
+      mesh.traverse(n => {
+        if (n.isMesh && n.material) {
+          const mats = Array.isArray(n.material) ? n.material : [n.material];
+          mats.forEach(m => {
+            m.transparent = true; // allow subtle opacity breathing
+            m.needsUpdate = true;
+            this._materials.push(m);
+          });
+        }
+      });
+    },
+    _smooth(u){ return u*u*(3 - 2*u); },
+
+    tick(timeMs) {
+      if (!this._materials.length) return;
+
+      const t = (timeMs || 0) / 1000;
+      const d = this.data;
+
+      const w  = d.speed * Math.PI * 2;
+      const s1 = (Math.sin(w * t) + 1) * 0.5;
+      const s2 = (Math.sin(w * 0.63 * t + 1.7) + 1) * 0.5;
+      const s3 = (Math.sin(w * 0.41 * t - 0.9) + 1) * 0.5;
+
+      let uHue = this._smooth( (s1*0.60 + s2*0.25 + s3*0.15) );
+      const hue = THREE.MathUtils.lerp(d.hueMin, d.hueMax, uHue);
+
+      const sat   = THREE.MathUtils.clamp(d.sat + d.satAmp   * (s2 - 0.5) * 2, 0, 1);
+      const light = THREE.MathUtils.clamp(d.light + d.lightAmp* (s3 - 0.5) * 2, 0, 1);
+
+      const op = d.opacityBreath > 0 ? THREE.MathUtils.clamp(1.0 - d.opacityBreath*0.5 + d.opacityBreath*0.5*Math.sin(w*0.33*t), 0.5, 1) : 1.0;
+
+      const color = new THREE.Color();
+      color.setHSL(hue, sat, light);
+
+      this.applyColor(color, op);
+    },
+    applyColor(color, opacity) {
+      const emissiveStrength = this.data.emissive;
+      this._materials.forEach(m => {
+        if (m.color) m.color.copy(color);
+        if (m.emissive) {
+          m.emissive.copy(color).multiplyScalar(emissiveStrength);
+        }
+        if (typeof opacity === 'number') m.opacity = opacity;
+        m.needsUpdate = true;
+      });
+    },
+    remove() {
+      this.el.removeEventListener('model-loaded', this.captureMaterials);
+      this.el.removeEventListener('object3dset', this.captureMaterials);
     }
   });
   </script>
 </head>
-
-<!-- ********************************* -->
-<!--        Assets Enviro       -->        
-<!-- ********************************* -->
   
 <body>
   <a-scene
-    renderer="colorManagement: true; physicallyCorrectLights: true; toneMapping: ACESFilmic; exposure: 1.2"
-    background="color: #c6ddf1"
-    fog="type: exponential; color: #d9d9d9; density: 0.1"
+    renderer="colorManagement: true; physicallyCorrectLights: true; toneMapping: ACESFilmic; exposure: 0.85; shadowMap: true;"
+    background="color: #9aa7b3"
+    fog="type: exponential; color: #7a8793; density: 0.14"
   >
     <a-assets timeout="15000">
-      <a-asset-item id="mdl-cristales" src="./assets/cristales_bacterias_2.glb"></a-asset-item>
-      <!-- <a-asset-item id="mdl-techo" src="./assets/techo.glb"></a-asset-item> -->
-      <a-asset-item id="planeta_museo_exterior" src="./assets/planeta_museo_central.glb"></a-asset-item>
-      <a-asset-item id="mdl-techo_paredes_2" src="./assets/paredes_suelo_textura_museo.glb"></a-asset-item>
+      <a-asset-item id="mdl-cristales" src="./asset/cristales_bacterias_2.glb"></a-asset-item>
+      <a-asset-item id="planeta_museo_exterior" src="./asset/planeta_museo_central.glb"></a-asset-item>
+      <a-asset-item id="mdl-techo_paredes_2" src="./asset/paredes_suelo_textura_museo.glb"></a-asset-item>
+      <a-asset-item id="museum_roof" src="./asset/museum_roof.glb"></a-asset-item>
+      <a-asset-item id="museum_floor_dark" src="./asset/museum_floor_light.glb"></a-asset-item>
+      <a-asset-item id="animacion_bacteria_color" src="./asset/ANIMACION_bacteria_color_2.glb"></a-asset-item>
+      <a-asset-item id="Purple_Elixir_Cylinder" src="./asset/Purple_Elixir_Cylinder.glb"></a-asset-item>
+
+      <!-- VIDEO ASSET (muted for autoplay) -->
+      <video id="museum-video"
+             src="./asset/purple_bacteria_screen_video.mp4"
+             loop
+             muted
+             playsinline
+             crossoin="anonymous"
+             preload="auto">
+      </video>
+
+      <!-- VOICEOVER AUDIO ASSETS -->
+      <audio id="planet-voiceover" src="./asset/planet_voiceover_01.mp3" preload="auto"></audio>
+      <audio id="museum-voiceover-1" src="./asset/museum_voiceover_1.mpeg" preload="auto"></audio>
+      <audio id="museum-voiceover-2" src="./asset/museum_voiceover_2.mpeg" preload="auto"></audio>
+
+      <!-- NEW: SPONSORS IMAGE -->
+      <img id="sponsors" src="./asset/sponsors_logos.jpeg" crossoin="anonymous">
     </a-assets>
 
-    <a-sound id="bg-sound" src="./assets/music.mp3" autoplay="false" loop="true" volume="0.4" position="0 1.6 0"></a-sound>
+    <!-- Global lights — darker mood -->
+    <a-entity light="type: ambient; intensity: 0.6; color: #ffffff"></a-entity>
+    <a-entity light="type: hemisphere; intensity: 0.12; color: #dfe7ef; groundColor: #39454f"></a-entity>
 
-    <!-- Modern light rig -->
-    <a-entity light="type: ambient; intensity: 0.2"></a-entity>
-    <a-entity light="type: hemisphere; intensity: 0.4; color: #ffffff; groundColor: #556677"></a-entity>
-    <a-entity light="type: directional; intensity: 2.2" position="2 4 3"></a-entity>
+    <!-- ============================================== -->
+    <!-- SPOTLIGHTS — one per major element (like planet) -->
+    <!-- ============================================== -->
 
-    <!-- Models -->
-    <!-- <a-entity gltf-model="#mdl-techo" position="-1 6 10" scale="1 1 1"></a-entity> -->
-    <a-entity gltf-model="#mdl-cristales" position="0 6 10" scale="1 1 1" animation-mixer></a-entity>
+    <!-- BIG SCREEN spotlight (aimed at the screen) -->
+    <a-entity id="screen-spot"
+              position="2 4 2"
+              light="type: spot; intensity: 3; angle: 30; penumbra: 0.6; distance: 24; decay: 1; color: #ffffff; castShadow: false; target: #video-screen">
+    </a-entity>
 
-    <!-- Planet: starts hidden; shows only when the rig is within 'distance' meters -->
+    <!-- PLANET spotlight (aimed at the planet) -->
+    <a-entity id="planet-spot"
+              position="3 4 0.8"
+              light="type: spot; intensity: 2.8; angle: 35; penumbra: 0.6; distance: 18; decay: 1; color: #fff3e6; castShadow: false; target: #planet">
+    </a-entity>
+
+    <!-- STATUE spotlight -->
+    <a-entity id="statue-spot"
+              position="-2.2 4.2 -8.4"
+              light="type: spot; intensity: 2.6; angle: 32; penumbra: 0.55; distance: 20; decay: 1; color: #eae8ff; castShadow: false; target: #animation_statue">
+    </a-entity>
+
+    <!-- ELIXIR CYLINDER spotlight -->
+    <a-entity id="elixir-spot" 
+              position="6.3 8 -8.4" 
+              light="type: spot; intensity: 6; angle: 90; penumbra: 0.55; distance: 50; decay: 1; color: #e7f1ff; castShadow: false; target: #Elixir_Cylinder">
+    </a-entity>
+
+    <!-- SPONSORS WALL spotlight -->
+    <a-entity id="sponsors-spot"
+              position="8.8 4.6 -2"
+              light="type: spot; intensity: 2.8; angle: 28; penumbra: 0.2; distance: 14; decay: 1; color: #fffdf0; castShadow: false;target: #sponsors-wall">
+    </a-entity>
+
+    <!-- CRYSTALS spotlight -->
+    <a-entity id="crystals-spot" 
+              position="0 8 -9.5" 
+              light="type: spot; intensity: 10; angle: 90; penumbra: 0.55; distance: 30; decay: 1; color: #e8f3ff; castShadow: false;">
+    </a-entity>
+
+    <!-- MUSEUM ROOF spotlight -->
+    <a-entity id="roof-spot" 
+              position="1 9 9.5" 
+              light="type: spot; intensity: 4.4; angle: 180; penumbra: 0.5; distance: 30; decay: 1; color: #ffffff; castShadow: false; target: #roof">
+    </a-entity>
+
+    <!-- MUSEUM SHELL / WALLS spotlight -->
+    <a-entity id="shell-spot"
+              position="-2 8 8"
+              light="type: spot; intensity: 1.8; angle: 55; penumbra: 0.55; distance: 35; decay: 1; color: #f6f7fb; castShadow: false; target: #museum-shell">
+    </a-entity>
+
+    <!-- FLOOR spotlight (soft, wide) -->
+    <a-entity id="floor-spot"
+              position="0 5 6"
+              light="type: spot; intensity: 1.2; angle: 70; penumbra: 0.7; distance: 30; decay: 1; color: #ffffff; castShadow: false; target: #floor">
+    </a-entity>
+
+    <!-- TEXT PANELS: gentle point lights so text is readable -->
+    <a-entity id="planet-text-light" position="5 2.2 -0.2" light="type: point; intensity: 0.6; distance: 6; decay: 2; color: #ffffff"></a-entity>
+    <a-entity id="elixir-text-light" position="8.4 2.2 -9"   light="type: point; intensity: 0.6; distance: 6; decay: 2; color: #ffffff"></a-entity>
+    <a-entity id="statue-text-light" position="-2.1 2.5 -9"  light="type: point; intensity: 0.6; distance: 6; decay: 2; color: #ffffff"></a-entity>
+
+    <!-- Background music -->
+    <a-sound id="bg-sound" src="./asset/music.mp3" autoplay="false" loop="true" volume="0.22" position="0 1.6 0"></a-sound>
+
+    <!-- Modelos (now with an ID for lighting target) -->
+    <a-entity id="crystals" gltf-model="#mdl-cristales" position="0 6 10" scale="1 1 1" animation-mixer shadow="cast: true; receive: true"></a-entity>
+
+    <!-- Planeta -->
     <a-entity id="planet"
               gltf-model="#planeta_museo_exterior"
               position="3 2 0"
               scale="1 1 1"
-              show-on-near="target: #rig; distance: 4"
+              shadow="cast: true; receive: true"
+              show-on-near="target: #camera; distance: 4; duration: 1200"
               animation__rotation="property: rotation; to: 5 5 600; loop: true; dur: 20000; easing: linear"
               animation__float="property: position; dir: alternate; dur: 4000; easing: easeInOutSine; loop: true; to: 3 2.05 0">
     </a-entity>
 
-    <a-entity gltf-model="#mdl-techo_paredes_2" position="0 6 10" scale="1 1 1" animation-mixer></a-entity>
-
-  <!-- ********************************* -->
-  <!--        Interactividad       -->        
-  <!-- ********************************* -->
-    
-    <!-- Camera + controls -->
-    <!-- Move with WASD on the RIG so #rig position actually changes -->
-    <a-entity id="rig" position="0 1.6 4" wasd-controls>
-      <a-entity camera look-controls cursor="rayOrigin: mouse"></a-entity>
+    <!-- Estatua Animación (now with lava-lamp color drift) -->
+    <a-entity id="animation_statue"
+              gltf-model="#animacion_bacteria_color"
+              position="0 2.6 -10.5"
+              scale="1.8 1.8 1.8"
+              shadow="cast: true; receive: true"
+              lava-lamp-color="hueMin: 0.62; hueMax: 0.78; sat: 0.9; light: 0.55; satAmp: 0.12; lightAmp: 0.1; speed: 0.08; emissive: 0.35; opacityBreath: 0">
     </a-entity>
 
-    <!-- If you want the distance readout again, uncomment this and add ; debug: #debug above
-    <a-entity id="debug" position="0 2 -2" text="value: ; align: center; color: #000"></a-entity>
-    -->
+    <!-- NEW: Statue voiceover, text group and Play button -->
+    <a-sound id="statue-voice"
+             src="#museum-voiceover-2"
+             autoplay="false"
+             loop="false"
+             position="0 2.2 -10.5"
+             volume="1.8">
+    </a-sound>
+
+    <a-entity id="statue-text-group"
+              position="-2.1 2.1 -9"
+              rotation="0 10 0"
+              visible="false"
+              shadow="receive: true">
+      <a-plane width="3.8" height="3.8" color="#000000"
+               material="transparent: true; opacity: 0.45"></a-plane>
+      <a-entity id="statue-text"
+                position="0 0.4 0.01"
+                text="value: ; align: left; wrapCount: 52; width: 3.6; color: #FFFFFF; opacity: 1">
+      </a-entity>
+    </a-entity>
+
+    <a-entity id="statue-play-button" position="0 1.2 -9.0" rotation="0 0 0">
+      <a-plane width="1.2" height="0.45" color="#ffffff"
+               material="transparent: true; opacity: 0.7"
+               class="clickable"
+               toggle-entity-visibility="target: #statue-text-group; label: #statue-play-label; sound: #statue-voice; playText: Play; pauseText: Pause"
+               shadow="receive: true">
+      </a-plane>
+      <a-entity id="statue-play-label"
+                position="0 0 0.01"
+                text="value: Play; align: center; width: 2.2; color: #111; wrapCount: 20">
+      </a-entity>
+    </a-entity>
+    <!-- /NEW statue block -->
+
+    <!-- Estatua Cilindro de Elixir -->
+    <a-entity id="Elixir_Cylinder"
+              gltf-model="#Purple_Elixir_Cylinder"
+              position="6.5 2.3 -10.7"
+              scale="2 2 2"
+              shadow="cast: true; receive: true">
+    </a-entity>
+
+    <!-- Pedestal bajo el planeta (SIEMPRE visible) -->
+    <a-entity id="planet-pedestal" position="3 0 -2" shadow="cast: true; receive: true">
+      <a-cylinder position="0 0.05 0" radius="1.05" height="0.1" color="#7f8994" material="metalness: 0.2; roughness: 0.85" shadow="receive: true"></a-cylinder>
+      <a-cylinder position="0 0.3 0"  radius="0.9"  height="0.5" color="#9aa3ad" material="metalness: 0.2; roughness: 0.6"  shadow="cast: true; receive: true"></a-cylinder>
+      <a-cylinder position="0 0.58 0" radius="0.7"  height="0.06" color="#cfd5db" material="metalness: 0.15; roughness: 0.4" shadow="cast: true; receive: true"></a-cylinder>
+
+      <!-- Voiceover sound (positional). Louder and non-looping -->
+      <a-sound id="planet-voice"
+               src="#planet-voiceover"
+               autoplay="false"
+               loop="false"
+               position="0 1 0"
+               volume="1.8">
+      </a-sound>
+
+      <!-- In-world PLAY/PAUSE button next to pedestal -->
+      <a-entity id="info-play-button" position="0 0.8 1" rotation="0 0 0">
+        <a-plane width="1.2" height="0.45" color="#ffffff"
+                 material="transparent: true; opacity: 0.7"
+                 class="clickable"
+                 toggle-entity-visibility="target: #planet-text-group; label: #info-play-label; sound: #planet-voice; playText: Play; pauseText: Pause" shadow="receive: true">
+        </a-plane>
+        <a-entity id="info-play-label"
+                  position="0 0 0.01"
+                  text="value: Play; align: center; width: 2.2; color: #111; wrapCount: 20">
+        </a-entity>
+      </a-entity>
+    </a-entity>
+
+    <!-- Texto + fondo (grupo) — controlado por el botón (empieza oculto) -->
+    <a-entity id="planet-text-group"
+              position="5 1.6 -0.2"
+              rotation="0 -25 0"
+              visible="false" shadow="receive: true">
+      <a-plane id="planet-text-bg" width="3.6" height="3.1" color="#000000" material="transparent: true; opacity: 0.45"></a-plane>
+      <a-entity id="planet-text" position="0 0.2 0.01"
+                text="value: ; align: left; wrapCount: 50; width: 3.5; color: #FFFFFF; opacity: 1"></a-entity>
+    </a-entity>
+
+    <!-- BIG SCREEN with the video + in-world mute/unmute button -->
+    <a-entity id="screen-cluster" position="2.8 0 5" rotation="0 180 0" shadow="cast: false; receive: true">
+      <!-- Background frame behind the video (receives light/shadows) -->
+      <a-plane id="screen-frame" position="0 3 -2.02" width="8.6" height="4.6" color="#111"
+               material="metalness: 0.1; roughness: 0.9" shadow="receive: true"></a-plane>
+
+      <!-- The actual video surface (lit so the spotlight affects it) -->
+      <a-video id="video-screen"
+               src="#museum-video"
+               position="0 3 -2"
+               width="8"
+               height="4.2"
+               rotation="0 0 0"
+               material="metalness: 0; roughness: 1"
+               shadow="receive: true">
+      </a-video>
+
+      <!-- In-world mute/unmute button, placed to the lower-right of the screen -->
+      <a-entity id="video-audio-button" position="3.9 0.8 -1.95" rotation="0 0 0">
+        <a-plane width="1.2" height="0.45" color="#ffffff" material="transparent: true; opacity: 0.7"
+                 class="clickable"
+                 video-audio-toggle="video: #museum-video; label: #video-audio-label"></a-plane>
+        <a-entity id="video-audio-label" position="0 0 0.01"
+                  text="value: Unmute; align: center; width: 2.2; color: #111; wrapCount: 20"></a-entity>
+      </a-entity>
+    </a-entity>
+
+    <!-- Museum roof receives shadows (now given an ID for targeting) -->
+    <a-entity id="roof" gltf-model="#museum_roof" position="1 8 8.3" scale="0.8 0.8 0.8" animation-mixer shadow="receive: true"></a-entity>
+    
+    <!-- Museum shell / walls (ID added for targeting) -->
+    <a-entity id="museum-shell" gltf-model="#mdl-techo_paredes_2" position="0 6 10" scale="1 1 1" animation-mixer shadow="receive: true"></a-entity>
+
+    <!-- Museum Floor (ID added for targeting) -->
+    <a-entity id="floor" gltf-model="#museum_floor_dark" position="0 6.05 9" scale="1 1 1" animation-mixer shadow="receive: true"></a-entity>
+
+    <!-- ============================== -->
+    <!-- NEW: ELIXIR PLAY BUTTON + TEXT -->
+    <!-- ============================== -->
+
+    <!-- Positional voiceover for the Elixir text panel -->
+    <a-sound id="elixir-voice"
+             src="#museum-voiceover-1"
+             autoplay="false"
+             loop="false"
+             position="6.5 2.0 -10.7"
+             volume="1.8">
+    </a-sound>
+
+    <!-- Text panel (hidden by default), slightly to the right of the cylinder -->
+    <a-entity id="elixir-text-group"
+              position="8.4 2.1 -9"
+              rotation="0 -15 0"
+              visible="false"
+              shadow="receive: true">
+      <a-plane width="3.6" height="3.4" color="#000000"
+               material="transparent: true; opacity: 0.45"></a-plane>
+      <a-entity id="elixir-text"
+                position="0 0 0.01"
+                text="value: ; align: left; wrapCount: 50; width: 3.5; color: #FFFFFF; opacity: 1">
+      </a-entity>
+    </a-entity>
+
+    <!-- Play/Pause button placed IN FRONT of the Elixir Cylinder (toward the camera) -->
+    <a-entity id="elixir-play-button" position="6.5 1.2 -9.2" rotation="0 0 0">
+      <a-plane width="1.2" height="0.45" color="#ffffff"
+               material="transparent: true; opacity: 0.7"
+               class="clickable"
+               toggle-entity-visibility="target: #elixir-text-group; label: #elixir-play-label; sound: #elixir-voice; playText: Play; pauseText: Pause"
+               shadow="receive: true">
+      </a-plane>
+      <a-entity id="elixir-play-label"
+                position="0 0 0.01"
+                text="value: Play; align: center; width: 2.2; color: #111; wrapCount: 20">
+      </a-entity>
+    </a-entity>
+
+    <!-- ============================== -->
+    <!-- SPONSORS WALL (image panel) -->
+    <!-- ============================== -->
+    <a-entity id="sponsors-wall" position="10.1 2 -2" rotation="0 -90 0" shadow="receive: true">
+      <!-- Frame behind the logos -->
+      <a-plane width="3.2" height="2.0" color="#0d0f12"
+               material="metalness: 0.1; roughness: 0.9"
+               position="0 0 -0.02"
+               shadow="receive: true"></a-plane>
+      <!-- The sponsors image itself -->
+      <a-image src="#sponsors"
+               width="3.0" height="1.8"
+               material="shader: standard; metalness: 0.0; roughness: 0.95"
+               shadow="receive: true"></a-image>
+      <!-- Soft area light feel via emissive overlay -->
+      <a-plane width="3.0" height="1.8" position="0 0 0.01"
+               material="color: #ffffff; transparent: true; opacity: 0.06"></a-plane>
+    </a-entity>
+
+    <!-- Cámara (WASD + look on the SAME entity) -->
+    <a-entity id="" position="7.5 2 -2" rotation="0 -90 0">
+      <a-entity id="camera" camera look-controls wasd-controls="acceleration: 50; fly: false" cursor="rayOrigin: mouse"></a-entity>
+    </a-entity>
   </a-scene>
 
   <!-- ********************************* -->
@@ -117,17 +627,106 @@
   <!-- ********************************* -->
   
   <script>
-  // Play background sound on first user interaction (autoplay policies)
+  // Background music (start on first user interaction once)
   function playSound() {
     const sound = document.querySelector("#bg-sound");
     if (sound && sound.components && sound.components.sound) {
       sound.components.sound.playSound();
     }
   }
-  document.addEventListener("click", playSound);
+  document.addEventListener("click", playSound, { once: true });
+
+  // One-time audio unlock + voiceover prime (so first click on Play works)
+  function unlockAndPrimeVoice() {
+    const scene = document.querySelector('a-scene');
+    try {
+      const ctx = scene && scene.audioListener && scene.audioListener.context;
+      if (ctx && ctx.state !== 'running') ctx.resume();
+    } catch(e) {}
+    // Prime planet voice
+    const voice = document.querySelector('#planet-voice');
+    if (voice && voice.components && voice.components.sound) {
+      try {
+        voice.components.sound.stopSound();
+        voice.components.sound.playSound();
+        voice.components.sound.pauseSound();
+      } catch(e) {}
+    }
+    // Prime elixir voice
+    const elixirVoice = document.querySelector('#elixir-voice');
+    if (elixirVoice && elixirVoice.components && elixirVoice.components.sound) {
+      try {
+        elixirVoice.components.sound.stopSound();
+        elixirVoice.components.sound.playSound();
+        elixirVoice.components.sound.pauseSound();
+      } catch(e) {}
+    }
+    // Prime statue voice (NEW)
+    const statueVoice = document.querySelector('#statue-voice');
+    if (statueVoice && statueVoice.components && statueVoice.components.sound) {
+      try {
+        statueVoice.components.sound.stopSound();
+        statueVoice.components.sound.playSound();
+        statueVoice.components.sound.pauseSound();
+      } catch(e) {}
+    }
+  }
+  document.addEventListener('click', unlockAndPrimeVoice, { once: true, passive: true });
+  document.addEventListener('touchend', unlockAndPrimeVoice, { once: true, passive: true });
+
+  // Ensure the video starts (muted autoplay should work; also retry on user gesture)
+  const vid = document.getElementById('museum-video');
+  function tryPlayVideo() {
+    if (!vid) return;
+    const p = vid.play();
+    if (p && typeof p.then === 'function') p.catch(()=>{});
+  }
+  if (vid) {
+    tryPlayVideo();
+    const resume = () => { tryPlayVideo(); document.removeEventListener('click', resume); document.removeEventListener('touchend', resume); };
+    document.addEventListener('click', resume, { passive: true });
+    document.addEventListener('touchend', resume, { passive: true });
+  }
+
+  // Planet text (existing)
+  const txt = `Over three billion years ago, Earth was a very different place: young oceans, almost no oxygen, and layers of water where light filtered gently down. In that setting, life began to use sunlight in simple ways.
+
+Among those early light-users were the purple bacteria. They carry out photosynthesis without releasing oxygen. Instead of splitting water, they use substances like hydrogen sulphide or organic compounds. That’s why they thrive where there is light but little oxygen—in microbial mats and stratified waters. They offer a glimpse of what photosynthesis may have looked like before the version that oxygenated the planet.
+
+Much later came the cyanobacteria with the “modern” form of photosynthesis that does release oxygen, triggering the Great Oxidation around 2.4 billion years ago—a leap that changed the air and the oceans for good.`;
+  const textEl = document.querySelector('#planet-text');
+  if (textEl) {
+    const current = textEl.getAttribute('text') || {};
+    textEl.setAttribute('text', Object.assign({}, current, { value: txt }));
+  }
+
+  // Elixir text (NEW)
+  const elixirTxt = `Some purple bacteria, specifically the non-sulphur types, are able to produce hydrogen when exposed to light. The process is called photofermentation: instead of needing high temperatures or pressures, these bacteria operate at room temperature and without oxygen, using light energy as the main “engine” and consuming simple organic compounds (for example, organic acids). For this reason, it is considered a pathway with low external energy input compared with industrial methods such as electrolysis, where electricity is the major cost.
+
+In practice, they are grown in photobioreactors: illuminated vessels where light and organic matter “go in” and hydrogen gas “comes out”. Groups such as Rhodobacter and Rhodopseudomonas are the most studied. The advantage is twofold: besides producing H₂, these bacteria can use carbon-rich waste streams (wastewater or agri-food by-products), turning “leftovers” into an energy resource. It is an active line of research within the circular economy and wastewater treatment, precisely because light provides much of the energy the system needs.`;
+  const elixirTextEl = document.querySelector('#elixir-text');
+  if (elixirTextEl) {
+    const current = elixirTextEl.getAttribute('text') || {};
+    elixirTextEl.setAttribute('text', Object.assign({}, current, { value: elixirTxt }));
+  }
+
+  // Statue text (NEW)
+  const statueTxt = `Why purple bacteria change colour
+
+The colour of these bacteria depends on their pigment mix. They contain bacteriochlorophylls, which harvest light and push the tone towards purples/magenta, and carotenoids, which act as photoprotection and add oranges and reds. It isn’t a fixed dye: the cell adjusts how much of each pigment it makes according to its environment—like moving sliders on an equaliser. How those pigments are packed into the light-harvesting complexes also shapes what we see.
+
+Environment drives the shift. Under strong light, cells boost carotenoids as a “sunshade”, and the culture shifts orange, salmon or reddish. Under low light, they increase bacteriochlorophyll and the photosynthetic machinery, and the tone becomes a deeper purple. Oxygen matters too: purple non-sulphur bacteria (e.g., Rhodobacter and Rhodopseudomonas) turn their photosynthetic apparatus on in low-oxygen conditions and look vivid; with aeration, they dial it down and may appear beige. In purple sulphur bacteria, intracellular sulphur granules scatter light and can mute the violet towards browns as granules appear or disappear.
+
+The palette is broad and varies by species and growth stage: pale pink, rose, magenta, violet, and also orange to brick-red or brown when carotenoids dominate or sulphur is present. Nutrients, culture age and temperature fine-tune the shade. In short, the colour isn’t paint—it’s metabolism adapting to light and oxygen—so it works as a simple visual “thermometer” of how these bacteria are operating.`;
+  const statueTextEl = document.querySelector('#statue-text');
+  if (statueTextEl) {
+    const current = statueTextEl.getAttribute('text') || {};
+    statueTextEl.setAttribute('text', Object.assign({}, current, { value: statueTxt }));
+  }
   </script>
 </body>
 </html>
+
 
 
 
